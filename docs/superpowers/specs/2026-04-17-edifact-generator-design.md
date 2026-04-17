@@ -11,7 +11,7 @@
 `edifact-generator` is a Rust crate that enables callers — including a future web frontend — to generate valid EDIFACT messages for the German energy market. It builds on top of `edifact-mapper` (from `Hochfrequenz/edifact_mapper`) and adds no transformation logic of its own. Its sole responsibilities are:
 
 1. Exposing the field requirements for a given format version / variant / PID as `PidRequirements`
-2. Accepting a caller-constructed `MessageTree` (a concrete, populated value tree) and producing an EDIFACT string by delegating to `edifact-mapper`
+2. Accepting a caller-constructed `DynamicInterchange` (with optional `__random` sentinel objects at leaf positions) and producing an EDIFACT string by delegating to `edifact-mapper`
 
 ---
 
@@ -19,16 +19,17 @@
 
 - Thin wrapper — no EDIFACT logic lives here; all serialisation is delegated to `edifact-mapper`
 - Fully serialisable public API — all types `Serialize + Deserialize`, suitable for JSON over HTTP
-- Support for "generate randomly" markers at leaf values — generators are **not** implemented yet; passing a `Random` field returns an error
+- Support for "generate randomly" markers at leaf values via a sentinel object — generators are **not** implemented yet; a `DynamicInterchange` containing a sentinel returns an error
 - Generic across all format versions, variants, and PIDs supported by `edifact-mapper`
-- Structured for a future frontend that renders a dynamic form from `PidRequirements` and submits a `MessageTree`
+- Structured for a future frontend that renders a dynamic form from `PidRequirements` and submits a `DynamicInterchange`
 
 ## Non-Goals
 
 - No random value generators in this iteration
 - No CLI or HTTP server in this iteration (single library crate)
-- No validation beyond "no Random values present" — full AHB validation is `edifact-mapper`'s responsibility
+- No validation beyond "no `__random` sentinels present" — full AHB validation is `edifact-mapper`'s responsibility
 - No support for multi-message interchanges in the first iteration (one message per `generate()` call)
+- No new tree/form types — `DynamicInterchange` from `edifact-mapper` is used directly
 
 ---
 
@@ -40,11 +41,13 @@
 [dependencies]
 edifact-mapper = { git = "https://github.com/Hochfrequenz/edifact_mapper" }
 mig-bo4e = { git = "https://github.com/Hochfrequenz/edifact_mapper" }
+serde_json = "1"
+thiserror = "2"
 ```
 
-No submodule, no path dependency. The compiled crate provides `PidRequirements`, `EntityRequirement`, `FieldRequirement`, `EntityScope`, `CodeValue`, `Mapper`, `DataDir`, and `to_edifact_struct()` — everything needed. YAML/TOML mapping files are compiled into the binary via `edifact-mapper`'s data bundle mechanism; `edifact-generator` never reads them directly.
+No submodule, no path dependency. The compiled crate provides `PidRequirements`, `DynamicInterchange`, `Mapper`, `DataDir`, and `to_edifact_struct()` — everything needed. YAML/TOML mapping files are compiled into the binary via `edifact-mapper`'s data bundle mechanism; `edifact-generator` never reads them directly.
 
-`mig-bo4e` is added separately to access `PidRequirements` and related types directly for re-export.
+`mig-bo4e` is added separately to access `PidRequirements` and related types for re-export.
 
 ---
 
@@ -58,9 +61,8 @@ edifact-generator/
 ├── README.MD
 └── src/
     ├── lib.rs          ← public API, re-exports
-    ├── types.rs        ← FieldValue, EntityInstance, MessageTree
     ├── generator.rs    ← Generator struct, get_requirements(), generate()
-    ├── reconstruct.rs  ← MessageTree → DynamicInterchange reconstruction
+    ├── sentinel.rs     ← walk DynamicInterchange for __random sentinel objects
     └── error.rs        ← GeneratorError
 ```
 
@@ -68,66 +70,17 @@ A Cargo workspace can be introduced later if a CLI or server crate is added.
 
 ---
 
-## Public Types
+## The `__random` Sentinel
 
-### `FieldValue`
+Fields that should eventually be randomly generated are represented by placing the following JSON object at any leaf position inside the `DynamicInterchange`:
 
-The value a single field in the message tree can hold:
-
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value")]
-pub enum FieldValue {
-    /// Field intentionally left blank (valid for optional fields).
-    Empty,
-    /// A concrete, caller-supplied value.
-    Fixed(serde_json::Value),
-    /// Placeholder: this field should be randomly generated.
-    /// Passing a `MessageTree` containing `Random` to `generate()` returns
-    /// `GeneratorError::RandomNotImplemented`.
-    Random,
-}
+```json
+{"__random": true}
 ```
 
-### `EntityInstance`
+This is a plain `serde_json::Value::Object` — no special encoding. It is safe to use alongside real field values because legitimate EDIFACT field values are always JSON strings (e.g. `"55001"`, `"DE0001234"`), never objects. There is no logical intersection between a user-entered string and the sentinel object, so accidental triggering is impossible.
 
-One concrete occurrence of an entity (e.g. one `Marktlokation`, one `Marktteilnehmer`). Carries all routing metadata needed by `generate()` to place its field values in the correct position of the `DynamicInterchange` JSON tree without any additional lookups.
-
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EntityInstance {
-    /// camelCase entity key, e.g. `"marktlokation"`, `"marktteilnehmer"`.
-    pub entity: String,
-
-    /// Whether this instance belongs to message-level or transaction-level stammdaten.
-    pub scope: EntityScope,
-
-    /// Which transaction this instance belongs to.
-    /// Must be `0` for `scope = Message`. For `scope = Transaction`, identifies
-    /// the transaction index within the interchange (0-based).
-    pub transaction_index: usize,
-
-    /// Field values for this instance, keyed by camelCase BO4E field name
-    /// (e.g. `"marktlokationsId"`, `"marktrolle"`).
-    /// Keys correspond to `FieldRequirement.bo4e_name` in `PidRequirements`.
-    pub fields: HashMap<String, FieldValue>,
-}
-```
-
-**Notes on missing information during implementation:** If `generate()` requires additional routing metadata (e.g. `map_key` for BTreeMap-keyed entities such as `marktteilnehmer[MS]`, or `is_companion` to route companion fields separately), those fields must be added to `EntityInstance`. They can be derived from `PidRequirements` at `MessageTree` construction time by the caller/frontend, which already has `PidRequirements` in scope.
-
-### `MessageTree`
-
-The complete concrete message: a flat list of all entity instances across all scopes and transactions.
-
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MessageTree {
-    pub instances: Vec<EntityInstance>,
-}
-```
-
-`generate()` groups instances by `(scope, transaction_index)` and entity name to reconstruct the `DynamicInterchange` stammdaten JSON.
+`generate()` walks the entire interchange value tree before delegating to `edifact-mapper`. If any sentinel is found, it returns `GeneratorError::RandomNotImplemented` immediately. Once random generators are implemented in a future iteration, the walker will invoke the appropriate generator for each sentinel and substitute the result in-place.
 
 ---
 
@@ -151,7 +104,8 @@ impl Generator {
     /// PID: which are required (AHB status), cardinality (is_array), valid code
     /// values, and whether the entity is message- or transaction-scoped.
     ///
-    /// Callers (e.g. a frontend) use this as the schema to construct a `MessageTree`.
+    /// Callers (e.g. a frontend) use this as the schema to construct a
+    /// `DynamicInterchange` with the appropriate structure.
     pub fn get_requirements(
         &self,
         fv: &str,
@@ -159,10 +113,10 @@ impl Generator {
         pid: &str,
     ) -> Result<PidRequirements, GeneratorError>;
 
-    /// Generate an EDIFACT string from a populated `MessageTree`.
+    /// Generate an EDIFACT string from a populated `DynamicInterchange`.
     ///
-    /// Returns `GeneratorError::RandomNotImplemented` if any field in `tree`
-    /// contains `FieldValue::Random`.
+    /// Returns `GeneratorError::RandomNotImplemented` if any field in `interchange`
+    /// contains the `{"__random": true}` sentinel object.
     ///
     /// All EDIFACT serialisation is delegated to `edifact-mapper`.
     pub fn generate(
@@ -170,7 +124,7 @@ impl Generator {
         fv: &str,
         variant: &str,
         pid: &str,
-        tree: MessageTree,
+        interchange: DynamicInterchange,
     ) -> Result<String, GeneratorError>;
 }
 ```
@@ -184,7 +138,7 @@ pub use mig_bo4e::pid_requirements::{
     PidRequirements, EntityRequirement, FieldRequirement,
     EntityScope, EntityMapKeyInfo, CodeValue, ChildGroupInfo,
 };
-pub use edifact_mapper::DataDir;
+pub use edifact_mapper::{DataDir, DynamicInterchange};
 ```
 
 ---
@@ -218,57 +172,71 @@ pub fn get_requirements(&self, fv: &str, variant: &str, pid: &str)
 
 ## `generate()` Implementation
 
-### Step 1 — Guard: no `Random` values
+### Step 1 — Walk for `__random` sentinels
 
-Scan all `EntityInstance::fields` values. If any is `FieldValue::Random`, return:
-
-```rust
-Err(GeneratorError::RandomNotImplemented {
-    entity: instance.entity.clone(),
-    field: field_name.clone(),
-})
-```
-
-### Step 2 — Reconstruct `DynamicInterchange` JSON
-
-Group `MessageTree::instances` by `scope`:
-
-- `EntityScope::Message` → contribute to `message_stammdaten: serde_json::Value`
-- `EntityScope::Transaction` grouped further by `transaction_index` → contribute to `tx_stammdaten: Vec<serde_json::Value>`
-
-Within each group, for each `EntityInstance`:
-
-1. Build a `serde_json::Map` of `{ field_name: value }` from `fields`, skipping `FieldValue::Empty` entries.
-2. Insert into the stammdaten object under the entity key:
-   - **Non-array entity** (`PidRequirements` says `is_array = false`): insert directly as an object — `stammdaten["prozessdaten"] = { ... }`
-   - **Map-keyed entity** (`map_key` present, e.g. `marktteilnehmer[MS]`): insert under the map key — `stammdaten["marktteilnehmer"]["MS"] = { ... }`
-   - **Plain array entity** (`is_array = true`, no `map_key`): append to an array — `stammdaten["marktlokation"] = [{ ... }, { ... }]`
-
-Entity cardinality (`is_array`, `map_key`) is looked up from `PidRequirements` at this step. If it turns out the caller also needs to carry these on `EntityInstance` to avoid the lookup, they are added as fields per the "missing information" policy stated in the `EntityInstance` definition above.
-
-### Step 3 — Build `DynamicInterchange`
+Delegate to `sentinel::find_random(interchange.as_value())`. This function recursively walks any `serde_json::Value` and returns `Some((path, value))` for the first encountered sentinel object `{"__random": true}`. If found, return:
 
 ```rust
-let interchange = DynamicInterchange {
-    interchangedaten: Interchangedaten::default(),
-    nachrichten: vec![Nachricht {
-        nachrichtendaten: Nachrichtendaten {
-            unh_referenz: "00001".to_string(),
-            nachrichten_typ: variant_to_message_type(variant), // e.g. "UTILMD"
-        },
-        stammdaten: message_stammdaten,
-        transaktionen: tx_stammdaten,
-    }],
-};
+Err(GeneratorError::RandomNotImplemented { path })
 ```
 
-Envelope fields (`UNB` sender/receiver) are left as defaults. A future iteration can expose them as special `EntityInstance` entries (entity `"interchangedaten"`, scope `Message`).
+where `path` is a dot-separated string describing the location in the tree (e.g. `"nachrichten[0].transaktionen[0].prozessdaten.vorgangId"`), useful for debugging.
 
-### Step 4 — Delegate
+### Step 2 — Delegate
+
+No reconstruction required. Pass the interchange directly:
 
 ```rust
 self.mapper.to_edifact_struct(&interchange, fv, variant, pid)
     .map_err(GeneratorError::from)
+```
+
+---
+
+## `sentinel` Module
+
+```rust
+// src/sentinel.rs
+
+/// Sentinel value that marks a field as "to be randomly generated".
+pub const SENTINEL_KEY: &str = "__random";
+
+/// Recursively walk `value`, returning the dot-path of the first
+/// `{"__random": true}` object found, or `None` if the tree is clean.
+pub fn find_random(value: &serde_json::Value) -> Option<String> {
+    find_random_inner(value, String::new())
+}
+
+fn find_random_inner(value: &serde_json::Value, path: String) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get(SENTINEL_KEY) == Some(&serde_json::Value::Bool(true)) {
+                return Some(if path.is_empty() { SENTINEL_KEY.to_string() } else { path });
+            }
+            for (key, child) in map {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                if let Some(found) = find_random_inner(child, child_path) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for (i, child) in arr.iter().enumerate() {
+                let child_path = format!("{path}[{i}]");
+                if let Some(found) = find_random_inner(child, child_path) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
 ```
 
 ---
@@ -278,8 +246,10 @@ self.mapper.to_edifact_struct(&interchange, fv, variant, pid)
 ```rust
 #[derive(Debug, thiserror::Error)]
 pub enum GeneratorError {
-    #[error("random value generators are not yet implemented (entity: {entity}, field: {field})")]
-    RandomNotImplemented { entity: String, field: String },
+    /// A `{"__random": true}` sentinel was found at `path` in the interchange.
+    /// Random value generators are not yet implemented.
+    #[error("random value generators are not yet implemented (found sentinel at: {path})")]
+    RandomNotImplemented { path: String },
 
     #[error("mapper error: {0}")]
     Mapper(#[from] edifact_mapper::MapperError),
@@ -303,16 +273,17 @@ This should be contributed back to `edifact_mapper` as a PR alongside or before 
 | Test | Description |
 |------|-------------|
 | `test_get_requirements_returns_entities` | `get_requirements("FV2504", "UTILMD_Strom", "55001")` returns non-empty `PidRequirements` with known entities |
-| `test_generate_random_field_returns_error` | A `MessageTree` with one `Random` field returns `RandomNotImplemented` |
-| `test_generate_empty_tree_returns_error` | Passing an empty `MessageTree` for a PID with required fields surfaces a mapper-level error |
+| `test_sentinel_found_in_leaf` | `find_random(json!({"a": {"__random": true}}))` returns `Some("a")` |
+| `test_sentinel_found_in_array` | `find_random` detects a sentinel inside a nested array element |
+| `test_sentinel_not_triggered_by_string` | `find_random(json!({"a": "__random"}))` returns `None` — string values never trigger |
+| `test_generate_random_sentinel_returns_error` | A `DynamicInterchange` with a `{"__random": true}` leaf returns `RandomNotImplemented` |
 | `test_pid_requirements_is_serializable` | `serde_json::to_value(&requirements)` round-trips without loss |
-| `test_message_tree_is_serializable` | `serde_json::to_value(&tree)` round-trips without loss |
-| `test_generate_produces_valid_edifact` | Fill all required fields for PID 55001 with `Fixed` values → `generate()` returns a string parseable by `edifact_parser` |
+| `test_generate_produces_valid_edifact` | A `DynamicInterchange` with all required fields for PID 55001 → `generate()` returns a string parseable by `edifact_parser` |
 
 ---
 
 ## Open Questions
 
 1. **`edifact-mapper` version pinning** — pin to a specific commit SHA or a published crates.io version? Recommend SHA until a tagged release is available.
-2. **Envelope fields** — sender/receiver in `Interchangedaten` are left as defaults for now. Should these be exposed as a top-level parameter on `generate()` (simple struct) or as special `EntityInstance` entries (more uniform)? Deferred to next iteration.
-3. **Multi-message interchanges** — currently one message per `generate()` call. If needed, `MessageTree` can be extended with a `message_index` on `EntityInstance` without breaking changes.
+2. **Envelope fields** — `Interchangedaten` (UNB sender/receiver) is already part of `DynamicInterchange` and can be populated directly by the caller. No special handling needed.
+3. **Multi-message interchanges** — `DynamicInterchange` already supports multiple `nachrichten`. `generate()` passes it through as-is; multi-message support is therefore implicit.
