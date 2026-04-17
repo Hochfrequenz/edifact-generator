@@ -1,0 +1,19 @@
+[package]
+name = "edifact-generator"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+repository = "https://github.com/Hochfrequenz/edifact-generator"
+description = "EDIFACT message generator for the German energy market"
+
+[dependencies]
+# TODO: replace path deps with pinned git deps once feat/expose-pid-requirements
+# is merged into edifact_mapper main:
+#   edifact-mapper = { git = "https://github.com/Hochfrequenz/edifact_mapper", rev = "<SHA>" }
+#   mig-bo4e       = { git = "https://github.com/Hochfrequenz/edifact_mapper", rev = "<SHA>" }
+edifact-mapper = { path = "../edifact_mapper/crates/edifact-mapper" }
+mig-bo4e       = { path = "../edifact_mapper/crates/mig-bo4e" }
+
+serde_json = "1"
+thiserror  = "2"
