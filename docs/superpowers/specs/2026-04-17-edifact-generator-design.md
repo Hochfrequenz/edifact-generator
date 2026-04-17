@@ -28,7 +28,6 @@
 - No random value generators in this iteration
 - No CLI or HTTP server in this iteration (single library crate)
 - No validation beyond "no `__random` sentinels present" — full AHB validation is `edifact-mapper`'s responsibility
-- No support for multi-message interchanges in the first iteration (one message per `generate()` call)
 - No new tree/form types — `DynamicInterchange` from `edifact-mapper` is used directly
 
 ---
@@ -75,7 +74,7 @@ A Cargo workspace can be introduced later if a CLI or server crate is added.
 Fields that should eventually be randomly generated are represented by placing the following JSON object at any leaf position inside the `DynamicInterchange`:
 
 ```json
-{"__random": true}
+{ "__random": true }
 ```
 
 This is a plain `serde_json::Value::Object` — no special encoding. It is safe to use alongside real field values because legitimate EDIFACT field values are always JSON strings (e.g. `"55001"`, `"DE0001234"`), never objects. There is no logical intersection between a user-entered string and the sentinel object, so accidental triggering is impossible.
@@ -264,21 +263,34 @@ One additive change to `Hochfrequenz/edifact_mapper`:
 
 - Add `pub fn pid_requirements(&self, fv, variant, pid) -> Result<PidRequirements, MapperError>` to `Mapper` in `crates/edifact-mapper/src/mapper.rs`
 
-This should be contributed back to `edifact_mapper` as a PR alongside or before the `edifact-generator` implementation.
+### Branch & local path dependency workflow
+
+1. Make the change on a **feature branch** in the local `.project/edifact_mapper` repo (e.g. `feat/expose-pid-requirements`).
+2. During development and testing of `edifact-generator`, override the Git dependency with a **local path dependency** in `Cargo.toml` so the branch is picked up immediately without publishing:
+
+```toml
+[dependencies]
+edifact-mapper = { path = "../edifact_mapper/crates/edifact-mapper" }
+mig-bo4e       = { path = "../edifact_mapper/crates/mig-bo4e" }
+```
+
+3. Once the `edifact_mapper` PR is merged, replace the path overrides with the pinned Git dependency (SHA or tag) and remove the local override.
+
+The path override must **not** be committed to `main` in `edifact-generator` — it is a local development convenience only.
 
 ---
 
 ## Testing
 
-| Test | Description |
-|------|-------------|
-| `test_get_requirements_returns_entities` | `get_requirements("FV2504", "UTILMD_Strom", "55001")` returns non-empty `PidRequirements` with known entities |
-| `test_sentinel_found_in_leaf` | `find_random(json!({"a": {"__random": true}}))` returns `Some("a")` |
-| `test_sentinel_found_in_array` | `find_random` detects a sentinel inside a nested array element |
-| `test_sentinel_not_triggered_by_string` | `find_random(json!({"a": "__random"}))` returns `None` — string values never trigger |
-| `test_generate_random_sentinel_returns_error` | A `DynamicInterchange` with a `{"__random": true}` leaf returns `RandomNotImplemented` |
-| `test_pid_requirements_is_serializable` | `serde_json::to_value(&requirements)` round-trips without loss |
-| `test_generate_produces_valid_edifact` | A `DynamicInterchange` with all required fields for PID 55001 → `generate()` returns a string parseable by `edifact_parser` |
+| Test                                          | Description                                                                                                                 |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `test_get_requirements_returns_entities`      | `get_requirements("FV2504", "UTILMD_Strom", "55001")` returns non-empty `PidRequirements` with known entities               |
+| `test_sentinel_found_in_leaf`                 | `find_random(json!({"a": {"__random": true}}))` returns `Some("a")`                                                         |
+| `test_sentinel_found_in_array`                | `find_random` detects a sentinel inside a nested array element                                                              |
+| `test_sentinel_not_triggered_by_string`       | `find_random(json!({"a": "__random"}))` returns `None` — string values never trigger                                        |
+| `test_generate_random_sentinel_returns_error` | A `DynamicInterchange` with a `{"__random": true}` leaf returns `RandomNotImplemented`                                      |
+| `test_pid_requirements_is_serializable`       | `serde_json::to_value(&requirements)` round-trips without loss                                                              |
+| `test_generate_produces_valid_edifact`        | A `DynamicInterchange` with all required fields for PID 55001 → `generate()` returns a string parseable by `edifact_parser` |
 
 ---
 
