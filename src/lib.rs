@@ -1,36 +1,28 @@
-//! # edifact-generator
+//! EDIFACT message generator for the German energy market.
 //!
-//! Generate EDIFACT messages for the German energy market.
+//! # Quick start
 //!
-//! ## Quick start
+//! ```rust,no_run
+//! use edifact_generator::{Generator, DataDir};
 //!
-//! ```ignore
-//! use edifact_generator::{Generator, DataDir, DynamicInterchange};
-//! use mig_bo4e::model::{Interchange, Interchangedaten, Nachricht, Nachrichtendaten};
-//!
-//! let gen = Generator::new(DataDir::auto())?;
-//!
-//! // 1. Inspect what fields PID 55001 needs
-//! let requirements = gen.get_requirements("FV2504", "UTILMD_Strom", "55001")?;
-//!
-//! // 2. Build a DynamicInterchange from those requirements
-//! let interchange: DynamicInterchange = Interchange { /* ... */ };
-//!
-//! // 3. Generate
-//! let edifact = gen.generate("FV2504", "UTILMD_Strom", "55001", interchange)?;
+//! let generator = Generator::new(DataDir::auto())?;
+//! let pids = generator.list_pids()?;
+//! let requirements = generator.get_requirements("FV2504", "UTILMD_Strom", "55001")?;
+//! # Ok::<(), edifact_generator::GeneratorError>(())
 //! ```
 
-mod error;
-mod sentinel;
+pub mod error;
 pub mod generator;
+mod sentinel;
 
-pub use error::GeneratorError;
-pub use generator::Generator;
+pub use crate::error::GeneratorError;
+pub use crate::generator::{Generator, PidInfo};
 
-// Re-export upstream types so callers need only this crate.
-pub use edifact_mapper::DataDir;
-pub use edifact_mapper::DynamicInterchange;
+// Re-exports from edifact_mapper for consumers that build DynamicInterchange
+pub use edifact_mapper::{DataDir, DynamicInterchange, MapperError};
+
+// Re-export PidRequirements types so mako_hive doesn't need a direct mig_bo4e dep
 pub use mig_bo4e::pid_requirements::{
-    ChildGroupInfo, CodeValue, EntityMapKeyInfo, EntityRequirement, EntityScope, FieldRequirement,
-    PidRequirements,
+    ChildGroupInfo, CodeValue, EntityMapKeyInfo, EntityMapKeyValue, EntityRequirement, EntityScope,
+    FieldRequirement, PidRequirements,
 };

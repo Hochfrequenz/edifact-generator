@@ -1,8 +1,17 @@
-use edifact_mapper::{DataDir, DynamicInterchange, Mapper};
+use edifact_mapper::{DataDir, DynamicInterchange, EdifactParty, InterchangeEnvelope, InterchangeMessage, Mapper};
 use mig_bo4e::pid_requirements::PidRequirements;
 
 use crate::error::GeneratorError;
 use crate::sentinel;
+
+/// Metadata about a single PID available in the generator's data directory.
+#[derive(Debug, Clone)]
+pub struct PidInfo {
+    pub pid: String,
+    pub beschreibung: String,
+    pub fv: String,
+    pub variant: String,
+}
 
 /// Thin wrapper over [`edifact_mapper::Mapper`] for EDIFACT message generation.
 ///
@@ -38,6 +47,23 @@ impl Generator {
         Ok(self.mapper.pid_requirements(fv, variant, pid)?)
     }
 
+    /// List all PIDs available across all format versions in the configured data directory.
+    ///
+    /// Scans for bundle files, loads them, and returns one [`PidInfo`] per PID per variant.
+    /// Results are sorted by PID.
+    pub fn list_pids(&self) -> Result<Vec<PidInfo>, GeneratorError> {
+        let entries = self.mapper.list_pids()?;
+        Ok(entries
+            .into_iter()
+            .map(|e| PidInfo {
+                pid: e.pid,
+                beschreibung: e.beschreibung,
+                fv: e.fv,
+                variant: e.variant,
+            })
+            .collect())
+    }
+
     /// Generate an EDIFACT string from a populated [`DynamicInterchange`].
     ///
     /// Returns [`GeneratorError::RandomNotImplemented`] if any field in
@@ -57,7 +83,33 @@ impl Generator {
             return Err(GeneratorError::RandomNotImplemented { path });
         }
 
-        Ok(self.mapper.to_edifact_struct(&interchange, fv, variant, pid)?)
+        let ixd = &interchange.interchangedaten;
+        let envelope = InterchangeEnvelope {
+            sender: EdifactParty {
+                id: ixd.absender_code.clone().unwrap_or_default(),
+                qualifier: "500".to_string(),
+            },
+            receiver: EdifactParty {
+                id: ixd.empfaenger_code.clone().unwrap_or_default(),
+                qualifier: "500".to_string(),
+            },
+            interchange_ref: ixd.interchange_ref.clone().unwrap_or_else(|| "00001".to_string()),
+        };
+
+        let messages: Vec<InterchangeMessage> = interchange
+            .nachrichten
+            .into_iter()
+            .map(|n| InterchangeMessage {
+                message_ref: n.nachrichtendaten.unh_referenz,
+                msg_stammdaten: n.stammdaten,
+                tx_stammdaten: n.transaktionen,
+                fv: fv.to_string(),
+                variant: variant.to_string(),
+                pid: pid.to_string(),
+            })
+            .collect();
+
+        Ok(self.mapper.to_edifact_interchange(&envelope, &messages)?)
     }
 }
 
@@ -69,13 +121,16 @@ mod tests {
     use std::path::Path;
 
     fn data_dir() -> Option<std::path::PathBuf> {
-        // Point at the edifact_mapper cache relative to this crate's manifest dir.
-        let cache = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../edifact_mapper/cache/mappings");
-        if cache.join("FV2504").exists() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../edifact_mapper");
+        let dist = base.join("dist");
+        if dist.join("edifact-data-FV2504.bin").exists() {
+            return Some(dist);
+        }
+        let cache = base.join("cache/mappings");
+        if cache.join("edifact-data-FV2504.bin").exists() {
             return Some(cache);
         }
-        eprintln!("Skipping test: no DataBundle files found at {}", cache.display());
+        eprintln!("Skipping test: no edifact-data-FV2504.bin found in dist/ or cache/mappings/");
         None
     }
 
@@ -98,8 +153,8 @@ mod tests {
             "PID 55001 should have at least one entity"
         );
         assert!(
-            req.entities.iter().any(|e| e.entity == "prozessdaten"),
-            "PID 55001 should have a 'prozessdaten' entity"
+            req.entities.iter().any(|e| e.entity == "Prozessdaten"),
+            "PID 55001 should have a 'Prozessdaten' entity"
         );
     }
 
@@ -150,6 +205,31 @@ mod tests {
                 "error path should mention vorgangId, got: {path}"
             );
         }
+    }
+
+    #[test]
+    fn test_list_pids_returns_entries() {
+        let Some(gen) = make_generator() else {
+            return;
+        };
+        let pids = gen.list_pids().expect("list_pids should succeed");
+        assert!(!pids.is_empty(), "should return at least one PID");
+        assert!(
+            pids.iter().any(|p| p.pid == "55001"),
+            "should include PID 55001"
+        );
+        assert!(
+            pids.iter().any(|p| p.fv == "FV2504"),
+            "should include FV2504"
+        );
+        assert!(
+            pids.iter().any(|p| p.variant == "UTILMD_Strom"),
+            "should include UTILMD_Strom variant"
+        );
+        assert!(
+            pids.iter().any(|p| !p.beschreibung.is_empty()),
+            "at least one entry should have a non-empty beschreibung"
+        );
     }
 
     #[test]
