@@ -274,7 +274,7 @@ edifact-mapper = { path = "../edifact_mapper/crates/edifact-mapper" }
 mig-bo4e       = { path = "../edifact_mapper/crates/mig-bo4e" }
 ```
 
-3. Once the `edifact_mapper` PR is merged, replace the path overrides with the pinned Git dependency (SHA or tag) and remove the local override.
+3. Once the `edifact_mapper` PR is merged (later, not for this session), replace the path overrides with the pinned Git dependency (SHA or tag) and remove the local override. Write this as TODO comment inside the toml.
 
 The path override must **not** be committed to `main` in `edifact-generator` — it is a local development convenience only.
 
